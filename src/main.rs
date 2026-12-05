@@ -3742,6 +3742,7 @@ fn task_check_problems(root: &Path) -> usize {
 fn tasks(args: &[String]) {
     let mut mode = "status";
     let (mut key, mut disposition, mut evidence, mut reason, mut title) = (None, None, None, None, None);
+    let mut new_anchor = None;
     let mut record_digests = false;
     let mut dir = String::from(".");
     let mut i = 0;
@@ -3759,6 +3760,18 @@ fn tasks(args: &[String]) {
                 mode = "new";
                 title = args.get(i + 1).cloned();
                 i += 2;
+            }
+            "--rename" => {
+                mode = "rename";
+                key = args.get(i + 1).cloned();
+                // The new key is optional (the title's slug is the default); accept
+                // only an anchor-shaped argument so a bare directory stays the dir.
+                if args.get(i + 2).is_some_and(|s| s.starts_with('#') || s.starts_with("plan/")) {
+                    new_anchor = args.get(i + 2).cloned();
+                    i += 3;
+                } else {
+                    i += 2;
+                }
             }
             "--record" => {
                 mode = "record";
@@ -3782,7 +3795,7 @@ fn tasks(args: &[String]) {
                 i += 1;
             }
             s if s.starts_with("--") => {
-                eprintln!("host-lifecycle: unknown flag `{s}` (expected --check, --new, --record, --disposition, --evidence, --reason, --rederive, --record-digests)");
+                eprintln!("host-lifecycle: unknown flag `{s}` (expected --check, --new, --rename, --record, --disposition, --evidence, --reason, --rederive, --record-digests)");
                 process::exit(2);
             }
             s => {
@@ -3812,6 +3825,13 @@ fn tasks(args: &[String]) {
             println!("tasks: clean");
         }
         "record" => tasks_record(&root, key, disposition, evidence, reason, record_digests),
+        "rename" => match tasks_rename(&root, key, new_anchor) {
+            Ok(msg) => println!("{msg}"),
+            Err(e) => {
+                eprintln!("host-lifecycle: {e}");
+                process::exit(2);
+            }
+        },
         "rederive" => {
             if tasks_rederive(&root) > 0 {
                 process::exit(1);
@@ -3839,6 +3859,219 @@ fn tasks_new(title: Option<String>) {
     println!("- depends: ");
     println!("- verify: ");
     println!("- inputs: ");
+}
+
+/// The result of planning a task rename: changed plan documents, the re-keyed receipt
+/// ledger, and the counts the caller prints. Pure, so the migration is fixture-testable.
+#[derive(Debug)]
+struct RenameEdits {
+    old_key: String,
+    new_key: String,
+    docs: Vec<(String, String)>,
+    receipts: String,
+    edge_count: usize,
+    receipt_count: usize,
+}
+
+fn parse_task_key(key: &str) -> Option<(String, String)> {
+    let (plan, anchor) = key.split_once('#')?;
+    let num = plan.strip_prefix("plan/")?;
+    if anchor.is_empty() || num.len() != 4 || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((plan.to_string(), anchor.to_string()))
+}
+
+/// The title of an anchored `### ` heading, the half a rename keeps (only the anchor moves
+/// to the title's slug, so the rule's own remedy no longer orphans the receipt).
+fn heading_title(line: &str) -> Option<String> {
+    let t = line.trim();
+    let hashes = t.chars().take_while(|c| *c == '#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
+    }
+    let body = t[hashes..].trim_start();
+    let open = body.rfind("{#")?;
+    if !body.ends_with('}') {
+        return None;
+    }
+    let title = body[..open].trim_end();
+    if title.is_empty() {
+        None
+    } else {
+        Some(title.to_string())
+    }
+}
+
+/// Rename a task anchor to its title's slug across the heading, every `depends:` edge that
+/// names it, and the task-receipt ledger. Issue #39: the anchor rule's remedy (keep the
+/// title, rename the anchor) was unusable because the receipt is keyed by the old anchor
+/// and the gate HAZARDs the orphan. Every substitution is exact; a supplied new key must be
+/// the title's slug, because anything else re-creates the divergence the rule flags.
+fn rename_edits(
+    docs: &[(String, String)],
+    receipts: &str,
+    old: &str,
+    new: Option<&str>,
+) -> Result<RenameEdits, String> {
+    let (plan, old_anchor) =
+        parse_task_key(old).ok_or_else(|| format!("`{old}` is not a task key (plan/NNNN#anchor)"))?;
+    let (tasks, _) = parse_tasks(docs);
+    let task = tasks
+        .iter()
+        .find(|t| t.key == old)
+        .ok_or_else(|| format!("no task `{old}` under a `## Build sequence` section"))?;
+    let body = docs
+        .iter()
+        .find(|(rel, _)| rel == &task.rel)
+        .map(|(_, b)| b)
+        .ok_or_else(|| format!("the plan document `{}` did not read", task.rel))?;
+    let title = heading_title(body.lines().nth(task.line - 1).unwrap_or_default())
+        .ok_or_else(|| format!("cannot read the title of `{old}`"))?;
+    let slug = slugify(&title);
+    if slug.is_empty() {
+        return Err(format!("the title `{title}` has no slug characters"));
+    }
+    let new_anchor = match new {
+        Some(raw) => {
+            let anchor = match raw.split_once('#') {
+                Some((p, a)) if !p.is_empty() => {
+                    if p != plan {
+                        return Err(format!(
+                            "a rename cannot move `{old}` to another milestone (`{p}`)"
+                        ));
+                    }
+                    a.to_string()
+                }
+                Some((_, a)) => a.to_string(),
+                None => raw.to_string(),
+            };
+            if anchor != slug {
+                return Err(format!(
+                    "the new anchor must be the title's slug `{{#{slug}}}` (the remedy keeps the title)"
+                ));
+            }
+            slug
+        }
+        None => slug,
+    };
+    if new_anchor == old_anchor {
+        return Ok(RenameEdits {
+            old_key: old.to_string(),
+            new_key: old.to_string(),
+            docs: Vec::new(),
+            receipts: receipts.to_string(),
+            edge_count: 0,
+            receipt_count: 0,
+        });
+    }
+    let new_key = format!("{plan}#{new_anchor}");
+    if tasks.iter().any(|t| t.key == new_key) {
+        return Err(format!("`{new_key}` already names a task; refusing to collide"));
+    }
+
+    let mut out_docs = Vec::new();
+    let mut edge_count = 0;
+    for (rel, text) in docs {
+        if !rel.starts_with("plan/") {
+            continue;
+        }
+        let is_task_doc = rel == &task.rel;
+        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+        let mut changed = false;
+        let mut in_fence = false;
+        for (idx, line) in lines.iter_mut().enumerate() {
+            if is_task_doc && idx + 1 == task.line {
+                let needle = format!("{{#{old_anchor}}}");
+                if let Some(pos) = line.rfind(&needle) {
+                    line.replace_range(pos..pos + needle.len(), &format!("{{#{new_anchor}}}"));
+                    changed = true;
+                }
+                continue;
+            }
+            let trimmed = line.trim_start();
+            let fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
+            if fence {
+                in_fence = !in_fence;
+                continue;
+            }
+            if in_fence {
+                continue;
+            }
+            let Some(value) = trimmed.strip_prefix("- depends:") else { continue };
+            let mut edges = Vec::new();
+            let mut edge_changed = false;
+            for edge in value.split(',') {
+                let edge = edge.trim();
+                if edge.is_empty() {
+                    continue;
+                }
+                let mapped = if let Some(rest) = edge.strip_prefix('#') {
+                    if is_task_doc && rest == old_anchor {
+                        edge_changed = true;
+                        format!("#{new_anchor}")
+                    } else {
+                        edge.to_string()
+                    }
+                } else if let Some((p, a)) = edge.split_once('#') {
+                    if p == plan && a == old_anchor {
+                        edge_changed = true;
+                        format!("{plan}#{new_anchor}")
+                    } else {
+                        edge.to_string()
+                    }
+                } else {
+                    edge.to_string()
+                };
+                edges.push(mapped);
+            }
+            if edge_changed {
+                let indent = &line[..line.len() - trimmed.len()];
+                *line = format!("{indent}- depends: {}", edges.join(", "));
+                changed = true;
+                edge_count += 1;
+            }
+        }
+        if changed {
+            let mut text = lines.join("\n");
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            out_docs.push((rel.clone(), text));
+        }
+    }
+    let old_stanza = format!("[receipt \"{old}\"]");
+    let new_stanza = format!("[receipt \"{new_key}\"]");
+    let receipt_count = receipts.matches(&old_stanza).count();
+    let receipts = receipts.replace(&old_stanza, &new_stanza);
+    Ok(RenameEdits {
+        old_key: old.to_string(),
+        new_key,
+        docs: out_docs,
+        receipts,
+        edge_count,
+        receipt_count,
+    })
+}
+
+fn tasks_rename(root: &Path, old: Option<String>, new: Option<String>) -> Result<String, String> {
+    let old = old.ok_or_else(|| {
+        "usage: host-lifecycle tasks --rename <plan/NNNN#old> [<plan/NNNN#new>] [<dir>]".to_string()
+    })?;
+    let docs = tracked_markdown(root)?;
+    let receipts = fs::read_to_string(root.join(TASK_RECEIPTS)).unwrap_or_default();
+    let edits = rename_edits(&docs, &receipts, &old, new.as_deref())?;
+    for (rel, body) in &edits.docs {
+        write_atomic(&root.join(rel), body).map_err(|e| format!("cannot rewrite {rel}: {e}"))?;
+    }
+    if edits.receipts != receipts {
+        write_atomic(&root.join(TASK_RECEIPTS), &edits.receipts)
+            .map_err(|e| format!("cannot re-key {TASK_RECEIPTS}: {e}"))?;
+    }
+    Ok(format!(
+        "tasks --rename: {} -> {} ({} document(s), {} depends line(s), {} receipt stanza(s)); commit the rename",
+        edits.old_key, edits.new_key, edits.docs.len(), edits.edge_count, edits.receipt_count
+    ))
 }
 
 fn tasks_status(root: &Path) {
@@ -4183,6 +4416,62 @@ mod task_tests {
         assert_eq!(slugify("  Build & test (CI)!  "), "build-test-ci");
         assert_eq!(slugify("0042: ship it"), "0042-ship-it");
         assert_eq!(slugify("!!!"), "");
+    }
+
+    // issue #39: the anchor rule's remedy (keep the title, rename the anchor) must not
+    // orphan the task receipt. The rename moves the heading, every depends edge and the
+    // receipt key together, and the gate reads the pair as discharged.
+    #[test]
+    fn rename_rekeys_the_heading_edges_and_receipt_without_an_orphan() {
+        let docs = vec![
+            doc(
+                "plan/0041-x/README.md",
+                "## Build sequence\n\n### Gather the data {#gather-data}\n- verify: attested operator\n\n### Later {#later}\n- depends: #gather-data, plan/0042#other\n- verify: attested operator\n",
+            ),
+            doc(
+                "plan/0042-y/README.md",
+                "## Build sequence\n\n### Other {#other}\n- verify: attested operator\n\n### Uses {#uses}\n- depends: plan/0041#gather-data\n- verify: attested operator\n",
+            ),
+        ];
+        let receipts = "[receipt \"plan/0041#gather-data\"]\n    disposition = done\n    verify = attested operator\n";
+        let edits = rename_edits(&docs, receipts, "plan/0041#gather-data", Some("#gather-the-data")).unwrap();
+        assert_eq!(edits.new_key, "plan/0041#gather-the-data");
+        let own = &edits.docs.iter().find(|(r, _)| r == "plan/0041-x/README.md").unwrap().1;
+        assert!(own.contains("### Gather the data {#gather-the-data}"), "{own}");
+        assert!(own.contains("- depends: #gather-the-data, plan/0042#other"), "{own}");
+        let other = &edits.docs.iter().find(|(r, _)| r == "plan/0042-y/README.md").unwrap().1;
+        assert!(other.contains("- depends: plan/0041#gather-the-data"), "{other}");
+        assert!(edits.receipts.contains("[receipt \"plan/0041#gather-the-data\"]"), "{}", edits.receipts);
+        assert!(!edits.receipts.contains("[receipt \"plan/0041#gather-data\"]"), "{}", edits.receipts);
+
+        let (tasks, problems) = parse_tasks(&edits.docs);
+        assert!(problems.is_empty(), "{problems:?}");
+        let parsed = parse_task_receipts(&edits.receipts);
+        let none: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let lines = task_gate(Path::new("."), &tasks, &parsed, &none);
+        assert!(!lines.iter().any(|l| l.note.contains("orphan")), "the pair must not orphan");
+        assert!(lines.iter().any(|l| l.label == "task plan/0041#gather-the-data" && l.ok), "the renamed task must read discharged");
+    }
+
+    #[test]
+    fn rename_refuses_an_anchor_that_is_not_the_title_slug() {
+        let docs = vec![doc(
+            "plan/0041-x/README.md",
+            "## Build sequence\n\n### Gather the data {#gather-data}\n- verify: attested operator\n",
+        )];
+        let err = rename_edits(&docs, "", "plan/0041#gather-data", Some("#gather")).unwrap_err();
+        assert!(err.contains("title's slug"), "{err}");
+    }
+
+    #[test]
+    fn rename_keeps_a_fenced_depends_example_intact() {
+        let docs = vec![doc(
+            "plan/0041-x/README.md",
+            "## Build sequence\n\n### Gather the data {#gather-data}\n- verify: attested operator\n\n```\n- depends: #gather-data\n```\n",
+        )];
+        let edits = rename_edits(&docs, "", "plan/0041#gather-data", None).unwrap();
+        let own = &edits.docs.iter().find(|(r, _)| r == "plan/0041-x/README.md").unwrap().1;
+        assert!(own.contains("```\n- depends: #gather-data\n```"), "{own}");
     }
 
     #[test]
