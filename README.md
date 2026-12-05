@@ -41,6 +41,29 @@ committed `<manifest>.digests` ledger, and a later offline `obligations` run
 reports `STALE` if those inputs changed without a fresh re-derivation. The cheap
 hook signal that a proof's inputs drifted, without re-running the verifier.
 
+## Memory — recall within a window
+
+The repo `MEMORY.md` log grows without bound; at 606 KB it is roughly 150k
+tokens, larger than a 64k serving window. The memory surface is therefore
+paged, and one implementation serves both faces: the CLI verb and the MCP
+`memory_list` / `memory_read` tools.
+
+    host-lifecycle memory index [--source repo|per-user] [--limit N] [--cursor C] [--query TEXT]
+    host-lifecycle memory read <id|slug> [--source repo|per-user] [--offset N] [--limit N]
+
+`index` returns summaries only — a slug and description for the per-user
+store, a date, title, byte count and id for the repo log — and names a `next`
+cursor when more entries follow. `read` returns one entry or one bounded page;
+a large entry is sliced at a UTF-8 boundary and the reply names the next
+offset. Pages are bytes, not tokens, so no tokenizer enters the binary: the
+default read page is 8 KiB and the cap is 32 KiB.
+
+A cursor is stable while the log prepends at its head: repo entries are
+addressed by an id derived from the entry's first line, and an unknown cursor
+fails with a named stale-cursor remedy rather than silently restarting. The
+MCP tools carry the same arguments and descriptions; a verb added or changed
+here moves the MCP surface in the same release.
+
 ## Remap — the enforced adoption rename
 
 An adoption clean-break renames old ordinal concepts to content names.

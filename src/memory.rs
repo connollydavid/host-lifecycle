@@ -298,6 +298,334 @@ impl MemoryStore {
     }
 }
 
+/// One summary from a memory index: the fields recall keys on, plus the
+/// on-disk size so a caller can choose a bounded read. The body is not read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemorySummary {
+    pub slug: String,
+    pub title: String,
+    pub description: String,
+    pub bytes: usize,
+}
+
+/// One page of a listing. `next` is the cursor to start after the items;
+/// `None` means the listing ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub next: Option<String>,
+}
+
+/// One bounded slice of an entry. `next` is the byte offset to continue
+/// from, and is `None` when the slice reaches the end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemorySlice {
+    pub text: String,
+    pub offset: usize,
+    pub total: usize,
+    pub next: Option<usize>,
+}
+
+/// Slice `s` at `offset` for at most `limit` bytes without splitting a UTF-8
+/// code point. A limit smaller than one code point still returns one.
+pub fn slice_text(s: &str, offset: usize, limit: usize) -> MemorySlice {
+    let total = s.len();
+    let start = boundary_at_or_before(s, offset.min(total));
+    let mut end = boundary_at_or_before(s, (start.saturating_add(limit)).min(total));
+    if end <= start && start < total {
+        end = s[start..]
+            .char_indices()
+            .nth(1)
+            .map(|(i, _)| start + i)
+            .unwrap_or(total);
+    }
+    MemorySlice {
+        text: s[start..end].to_string(),
+        offset: start,
+        total,
+        next: if end < total { Some(end) } else { None },
+    }
+}
+
+fn boundary_at_or_before(s: &str, mut i: usize) -> usize {
+    if i >= s.len() {
+        return s.len();
+    }
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+impl MemoryStore {
+    /// List index summaries, `limit` per page, starting after `cursor` (a
+    /// slug). The entry body is not read: only the index and each file's
+    /// size. The index is sorted by slug, so a cursor is stable across
+    /// additions.
+    pub fn list_page(
+        &self,
+        limit: usize,
+        cursor: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<Page<MemorySummary>, String> {
+        let mut lines = self.read_index()?.unwrap_or_default();
+        lines.sort_by(|a, b| a.slug.cmp(&b.slug));
+        let filtered: Vec<&IndexLine> = lines
+            .iter()
+            .filter(|l| match cursor {
+                Some(c) => l.slug.as_str() > c,
+                None => true,
+            })
+            .filter(|l| match query {
+                Some(q) => {
+                    let q = q.to_lowercase();
+                    l.slug.to_lowercase().contains(&q)
+                        || l.title.to_lowercase().contains(&q)
+                        || l.description.to_lowercase().contains(&q)
+                }
+                None => true,
+            })
+            .collect();
+        let limit = limit.clamp(1, 200);
+        let end = limit.min(filtered.len());
+        let items: Vec<MemorySummary> = filtered[..end]
+            .iter()
+            .map(|l| {
+                let bytes = fs::metadata(self.entry_path(&l.slug))
+                    .map(|m| m.len() as usize)
+                    .unwrap_or(0);
+                MemorySummary {
+                    slug: l.slug.clone(),
+                    title: l.title.clone(),
+                    description: l.description.clone(),
+                    bytes,
+                }
+            })
+            .collect();
+        let next = if end < filtered.len() {
+            Some(filtered[end - 1].slug.clone())
+        } else {
+            None
+        };
+        Ok(Page { items, next })
+    }
+
+    /// Read one entry as a bounded slice. A page never splits a code point;
+    /// `next` carries the offset to continue from.
+    pub fn read_slice(&self, slug: &str, offset: usize, limit: usize) -> Result<MemorySlice, String> {
+        let content = fs::read_to_string(self.entry_path(slug))
+            .map_err(|e| format!("read {slug}: {e}"))?;
+        Ok(slice_text(&content, offset, limit))
+    }
+}
+
+/// The repo `MEMORY.md` log: append-only, one bullet per entry. The log is
+/// read whole (it is small on disk) but only a bounded page leaves the
+/// process. The cursor is an entry id, or `<id>@<offset>` inside a large
+/// entry, so a page walk is stable while new entries prepend at the head.
+pub struct MemoryLog {
+    content: String,
+    entries: Vec<LogEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogEntry {
+    pub id: String,
+    pub date: String,
+    pub title: String,
+    pub bytes: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+impl MemoryLog {
+    /// Open the log at `path`. A missing file is an empty log, not an error:
+    /// a project that has never recorded memory has nothing to page.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let content = match fs::read_to_string(path) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(format!("read {}: {e}", path.display())),
+        };
+        let entries = parse_log_entries(&content);
+        Ok(MemoryLog { content, entries })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the log carries an entry with this id.
+    pub fn has_id(&self, id: &str) -> bool {
+        self.entries.iter().any(|e| e.id == id)
+    }
+
+    /// List entry summaries, `limit` per page, starting after `cursor` (an
+    /// entry id). `next` is the last id returned.
+    pub fn index_page(
+        &self,
+        limit: usize,
+        cursor: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<Page<LogEntry>, String> {
+        let from = match cursor {
+            Some(c) => {
+                let base = c.split('@').next().unwrap_or(c);
+                match self.entries.iter().position(|e| e.id == base) {
+                    Some(i) => i + 1,
+                    None => return Err(format!("stale cursor {c:?}: re-run the index")),
+                }
+            }
+            None => 0,
+        };
+        let q = query.map(str::to_lowercase);
+        let filtered: Vec<&LogEntry> = self.entries[from..]
+            .iter()
+            .filter(|e| match &q {
+                Some(q) => {
+                    e.title.to_lowercase().contains(q)
+                        || e.date.contains(q.as_str())
+                        || e.id.contains(q.as_str())
+                }
+                None => true,
+            })
+            .collect();
+        let limit = limit.clamp(1, 200);
+        let end = limit.min(filtered.len());
+        let next = if end < filtered.len() {
+            Some(filtered[end - 1].id.clone())
+        } else {
+            None
+        };
+        Ok(Page {
+            items: filtered[..end].iter().map(|e| (*e).clone()).collect(),
+            next,
+        })
+    }
+
+    /// Read a bounded page starting at `cursor` (an entry id or
+    /// `<id>@<offset>`). `next` continues inside the entry when the page
+    /// stops there, else it names the next entry.
+    pub fn read_page(&self, cursor: Option<&str>, limit: usize) -> Result<Page<String>, String> {
+        let limit = limit.clamp(1, 32768);
+        let (id, offset) = match cursor {
+            Some(c) => match c.split_once('@') {
+                Some((id, off)) => (
+                    id.to_string(),
+                    off.parse::<usize>()
+                        .map_err(|_| format!("bad cursor offset in {c:?}"))?,
+                ),
+                None => (c.to_string(), 0),
+            },
+            None => match self.entries.first() {
+                Some(e) => (e.id.clone(), 0),
+                None => return Ok(Page { items: Vec::new(), next: None }),
+            },
+        };
+        let idx = self
+            .entries
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or_else(|| format!("stale cursor {id:?}: re-run the index"))?;
+        let entry = &self.entries[idx];
+        let start = entry.start.saturating_add(offset).min(entry.end);
+        let mut end = (start + limit).min(entry.end);
+        end = boundary_at_or_before(&self.content, end);
+        if end <= start && start < entry.end {
+            end = self.content[start..]
+                .char_indices()
+                .nth(1)
+                .map(|(i, _)| start + i)
+                .unwrap_or(entry.end);
+        }
+        let text = self.content[start..end].to_string();
+        let next = if end < entry.end {
+            Some(format!("{id}@{}", end - entry.start))
+        } else {
+            self.entries.get(idx + 1).map(|e| e.id.clone())
+        };
+        Ok(Page {
+            items: vec![text],
+            next,
+        })
+    }
+
+    /// Read one entry by id, bounded by `offset` and `limit`.
+    pub fn read_entry(&self, id: &str, offset: usize, limit: usize) -> Result<MemorySlice, String> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.id == id)
+            .ok_or_else(|| format!("no entry {id:?}"))?;
+        let text = &self.content[entry.start..entry.end];
+        Ok(slice_text(text, offset, limit))
+    }
+}
+
+fn parse_log_entries(content: &str) -> Vec<LogEntry> {
+    let mut starts = Vec::new();
+    let mut pos = 0usize;
+    for line in content.split_inclusive('\n') {
+        if line.starts_with("- ") {
+            starts.push(pos);
+        }
+        pos += line.len();
+    }
+    let mut seen = BTreeMap::<String, usize>::new();
+    let mut out = Vec::with_capacity(starts.len());
+    for (i, start) in starts.iter().copied().enumerate() {
+        let end = starts.get(i + 1).copied().unwrap_or(content.len());
+        let block = &content[start..end];
+        let first = block.lines().next().unwrap_or("");
+        let date = first
+            .strip_prefix("- ")
+            .and_then(|s| s.get(..10))
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
+            .unwrap_or("");
+        let title = log_title(first);
+        let hash = format!("{:016x}", fnv1a(first));
+        let n = seen.entry(hash.clone()).or_insert(0);
+        let id = if *n == 0 {
+            hash
+        } else {
+            format!("{hash}-{n}")
+        };
+        *n += 1;
+        out.push(LogEntry {
+            id,
+            date: date.to_string(),
+            title,
+            bytes: end - start,
+            start,
+            end,
+        });
+    }
+    out
+}
+
+fn log_title(first: &str) -> String {
+    if let Some(open) = first.find("— **") {
+        let rest = &first[open + "— **".len()..];
+        if let Some(close) = rest.find("**") {
+            return rest[..close].trim().to_string();
+        }
+    }
+    first.trim_start_matches("- ").chars().take(80).collect()
+}
+
+fn fnv1a(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 /// One index line: the slug, the link title, and the description (mirrors the
 /// frontmatter `description:` so recall and the index agree).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -431,6 +759,184 @@ fn validate_ymd(s: &str) -> Result<(), String> {
         return Err(format!("date {s:?}: day out of range"));
     }
     Ok(())
+}
+
+/// `host-lifecycle memory <index|read>`: the CLI face of the paging functions
+/// the MCP tools call. One implementation, two surfaces.
+pub fn command(args: &[String]) {
+    let mut sub: Option<String> = None;
+    let mut dir = PathBuf::from(".");
+    let mut source = String::from("per-user");
+    let mut limit: Option<usize> = None;
+    let mut cursor: Option<String> = None;
+    let mut query: Option<String> = None;
+    let mut offset: usize = 0;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "index" | "read" => sub = Some(args[i].clone()),
+            "--source" => {
+                i += 1;
+                source = args.get(i).cloned().unwrap_or_default();
+            }
+            "--limit" => {
+                i += 1;
+                limit = args.get(i).and_then(|s| s.parse::<usize>().ok());
+            }
+            "--cursor" => {
+                i += 1;
+                cursor = args.get(i).cloned();
+            }
+            "--query" => {
+                i += 1;
+                query = args.get(i).cloned();
+            }
+            "--offset" => {
+                i += 1;
+                offset = args.get(i).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+            }
+            "--dir" => {
+                i += 1;
+                dir = PathBuf::from(args.get(i).cloned().unwrap_or_else(|| ".".into()));
+            }
+            other if other.starts_with("--") => {
+                eprintln!("memory: unknown flag {other}");
+                usage();
+                std::process::exit(2);
+            }
+            other => positional.push(other.to_string()),
+        }
+        i += 1;
+    }
+    let Some(sub) = sub else {
+        usage();
+        std::process::exit(2);
+    };
+    let result = match sub.as_str() {
+        "index" => memory_index(&dir, &source, limit.unwrap_or(20), cursor.as_deref(), query.as_deref()),
+        "read" => {
+            let id = positional
+                .first()
+                .cloned()
+                .or_else(|| cursor.clone())
+                .unwrap_or_default();
+            memory_read(&dir, &source, &id, offset, limit.unwrap_or(8192).clamp(1, 32768))
+        }
+        _ => unreachable!(),
+    };
+    match result {
+        Ok(text) => println!("{text}"),
+        Err(e) => {
+            eprintln!("memory {sub}: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn memory_index(
+    dir: &Path,
+    source: &str,
+    limit: usize,
+    cursor: Option<&str>,
+    query: Option<&str>,
+) -> Result<String, String> {
+    if source == "repo" {
+        let log = MemoryLog::open(&dir.join("MEMORY.md"))?;
+        let page = log.index_page(limit, cursor, query)?;
+        if page.items.is_empty() {
+            return Ok("(no repo memory entries)".to_string());
+        }
+        let mut out = String::new();
+        for e in &page.items {
+            let date = if e.date.is_empty() { "(undated)" } else { &e.date };
+            out.push_str(&format!(
+                "- {date} — {} ({} bytes) id={}\n",
+                e.title, e.bytes, e.id
+            ));
+        }
+        if let Some(n) = &page.next {
+            out.push_str(&format!("next: {n}\n"));
+        }
+        return Ok(out);
+    }
+    if source != "per-user" {
+        return Err("--source must be per-user or repo".to_string());
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| "no HOME set; cannot locate the per-user store".to_string())?;
+    let store = MemoryStore::open(&home.join(".host-memory"), dir)?;
+    let page = store.list_page(limit, cursor, query)?;
+    if page.items.is_empty() {
+        return Ok("(no memory entries)".to_string());
+    }
+    let mut out = String::new();
+    for s in &page.items {
+        out.push_str(&format!(
+            "- [{}]({}.md): {} ({} bytes)\n",
+            s.title, s.slug, s.description, s.bytes
+        ));
+    }
+    if let Some(n) = &page.next {
+        out.push_str(&format!("next: {n}\n"));
+    }
+    Ok(out)
+}
+
+fn memory_read(
+    dir: &Path,
+    source: &str,
+    id: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<String, String> {
+    if source == "repo" {
+        let log = MemoryLog::open(&dir.join("MEMORY.md"))?;
+        if id.contains('@') {
+            let page = log.read_page(Some(id), limit)?;
+            let mut out = page.items.join("");
+            if let Some(n) = page.next {
+                out.push_str(&format!("\nnext: {n}"));
+            }
+            return Ok(out);
+        }
+        if !id.is_empty() && log.has_id(id) {
+            return log.read_entry(id, offset, limit).map(|s| render_slice(&s));
+        }
+        if !id.is_empty() {
+            return Err(format!("no repo entry {id:?}: re-run the index"));
+        }
+        let page = log.read_page(None, limit)?;
+        let mut out = page.items.join("");
+        if let Some(n) = page.next {
+            out.push_str(&format!("\nnext: {n}"));
+        }
+        return Ok(out);
+    }
+    if source != "per-user" {
+        return Err("--source must be per-user or repo".to_string());
+    }
+    if id.is_empty() {
+        return Err("read requires a slug".to_string());
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| "no HOME set; cannot locate the per-user store".to_string())?;
+    let store = MemoryStore::open(&home.join(".host-memory"), dir)?;
+    store.read_slice(id, offset, limit).map(|s| render_slice(&s))
+}
+
+fn render_slice(slice: &MemorySlice) -> String {
+    let mut out = slice.text.clone();
+    if let Some(next) = slice.next {
+        out.push_str(&format!("\n[next offset {next} of {} bytes]", slice.total));
+    }
+    out
+}
+
+fn usage() {
+    eprintln!("usage: host-lifecycle memory <index|read> [--dir <dir>] [--source per-user|repo] [--limit N] [--cursor C] [--query TEXT] [--offset N]");
 }
 
 #[cfg(test)]
@@ -597,5 +1103,174 @@ mod tests {
         let a = encode_cwd(Path::new("/mnt/c/Users/me/proj"));
         let b = encode_cwd(Path::new("/mnt/c/Users/me/proj"));
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn slice_text_respects_utf8_boundaries_and_returns_next() {
+        let s = "a—b—c"; // em dashes are three bytes each
+        let first = slice_text(s, 0, 4);
+        assert_eq!(first.text, "a—");
+        assert_eq!(first.next, Some(4));
+        let second = slice_text(s, first.next.unwrap(), 4);
+        assert_eq!(second.text, "b—");
+        assert_eq!(second.next, Some(8));
+        let last = slice_text(s, second.next.unwrap(), 4);
+        assert_eq!(last.text, "c");
+        assert_eq!(last.next, None);
+    }
+
+    #[test]
+    fn slice_text_returns_one_codepoint_when_limit_is_tiny() {
+        let s = "—x";
+        let slice = slice_text(s, 0, 1);
+        assert_eq!(slice.text, "—");
+        assert_eq!(slice.next, Some(3));
+    }
+
+    #[test]
+    fn store_list_page_reads_summaries_not_bodies() {
+        let root = tmp_root();
+        let store = MemoryStore::open(&root, Path::new("/proj/page")).unwrap();
+        for (slug, desc) in [("alpha", "first"), ("beta", "second"), ("gamma", "third")] {
+            let entry = MemoryEntry {
+                slug: slug.to_string(),
+                description: desc.to_string(),
+                body: format!("Body of {slug}.\n"),
+                entry_type: EntryType::Fact,
+                created: "2026-12-05".to_string(),
+                last_edited: "2026-12-05".to_string(),
+                superseded_by: String::new(),
+            };
+            store.write(&entry).unwrap();
+        }
+        let first = store.list_page(2, None, None).unwrap();
+        assert_eq!(first.items.len(), 2);
+        assert_eq!(first.items[0].slug, "alpha");
+        assert_eq!(first.items[0].description, "first");
+        assert_eq!(first.next.as_deref(), Some("beta"));
+        let second = store.list_page(2, first.next.as_deref(), None).unwrap();
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.items[0].slug, "gamma");
+        assert_eq!(second.next, None);
+    }
+
+    #[test]
+    fn store_read_slice_bounds_a_large_entry() {
+        let root = tmp_root();
+        let store = MemoryStore::open(&root, Path::new("/proj/slice")).unwrap();
+        let body = "—".repeat(50);
+        let entry = MemoryEntry {
+            slug: "big".to_string(),
+            description: "big".to_string(),
+            body: body.clone(),
+            entry_type: EntryType::Fact,
+            created: "2026-12-05".to_string(),
+            last_edited: "2026-12-05".to_string(),
+            superseded_by: String::new(),
+        };
+        store.write(&entry).unwrap();
+        let content = entry.render();
+        let start = content.find("———").expect("body present");
+        let slice = store.read_slice("big", start, 10).unwrap();
+        assert_eq!(slice.text, "———");
+        assert_eq!(slice.next, Some(start + 9));
+    }
+
+    #[test]
+    fn repo_log_parses_entries_and_pages_by_cursor() {
+        let log = "# memory\n\n- 2026-12-05 — **First.** Body one.\n  more one.\n\n- 2026-12-04 — **Second.** Body two.\n\n- **Undated.** Body three.\n";
+        let parsed = parse_log_entries(log);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].date, "2026-12-05");
+        assert_eq!(parsed[0].title, "First.");
+        assert_eq!(parsed[1].date, "2026-12-04");
+        assert_eq!(parsed[2].date, "");
+    }
+
+    #[test]
+    fn repo_log_index_and_read_page_continue_across_entries() {
+        let dir = tmp_root();
+        let path = dir.join("MEMORY.md");
+        fs::write(
+            &path,
+            "- 2026-12-05 — **First.** Body one.\n\n- 2026-12-04 — **Second.** Body two.\n\n- 2026-12-03 — **Third.** Body three.\n",
+        )
+        .unwrap();
+        let log = MemoryLog::open(&path).unwrap();
+        assert_eq!(log.len(), 3);
+        let page = log.index_page(2, None, None).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].title, "First.");
+        assert!(page.next.is_some());
+        let rest = log.index_page(2, page.next.as_deref(), None).unwrap();
+        assert_eq!(rest.items.len(), 1);
+        assert_eq!(rest.items[0].title, "Third.");
+
+        let read = log.read_page(None, 50).unwrap();
+        assert!(read.items[0].starts_with("- 2026-12-05"));
+        assert!(read.next.is_some(), "finished entry must name the next entry");
+        let next = log.read_page(read.next.as_deref(), 50).unwrap();
+        assert!(next.items[0].starts_with("- 2026-12-04"));
+    }
+
+    #[test]
+    fn repo_log_page_splits_one_large_entry() {
+        let dir = tmp_root();
+        let path = dir.join("MEMORY.md");
+        let big = format!("- 2026-12-05 — **Big.** {}\n", "x".repeat(100));
+        fs::write(&path, big).unwrap();
+        let log = MemoryLog::open(&path).unwrap();
+        let first = log.read_page(None, 20).unwrap();
+        let cursor = first.next.clone().expect("mid-entry next");
+        assert!(cursor.contains('@'), "cursor continues inside the entry: {cursor}");
+        let second = log.read_page(Some(&cursor), 200).unwrap();
+        assert!(second.next.is_none());
+    }
+
+    #[test]
+    fn repo_log_stale_cursor_is_named() {
+        let dir = tmp_root();
+        let path = dir.join("MEMORY.md");
+        fs::write(&path, "- 2026-12-05 — **First.** Body.\n").unwrap();
+        let log = MemoryLog::open(&path).unwrap();
+        let err = log.index_page(2, Some("deadbeef"), None).unwrap_err();
+        assert!(err.contains("stale cursor"), "named remedy: {err}");
+    }
+
+    #[test]
+    fn repo_log_index_query_filters_before_paging() {
+        let dir = tmp_root();
+        let path = dir.join("MEMORY.md");
+        fs::write(
+            &path,
+            "- 2026-12-05 — **MCP surface.** Body.\n\n- 2026-12-04 — **Other.** Body.\n\n- 2026-12-03 — **MCP paging.** Body.\n",
+        )
+        .unwrap();
+        let log = MemoryLog::open(&path).unwrap();
+        let page = log.index_page(10, None, Some("mcp")).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert!(page.items.iter().all(|e| e.title.contains("MCP")));
+        assert_eq!(page.next, None);
+    }
+
+    #[test]
+    fn store_list_page_query_filters_before_paging() {
+        let root = tmp_root();
+        let store = MemoryStore::open(&root, Path::new("/proj/query")).unwrap();
+        for (slug, desc) in [("alpha", "mcp note"), ("beta", "other"), ("gamma", "mcp page")] {
+            let entry = MemoryEntry {
+                slug: slug.to_string(),
+                description: desc.to_string(),
+                body: format!("Body of {slug}.\n"),
+                entry_type: EntryType::Fact,
+                created: "2026-12-05".to_string(),
+                last_edited: "2026-12-05".to_string(),
+                superseded_by: String::new(),
+            };
+            store.write(&entry).unwrap();
+        }
+        let page = store.list_page(10, None, Some("MCP")).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert!(page.items.iter().all(|s| s.description.contains("mcp")));
     }
 }

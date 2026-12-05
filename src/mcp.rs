@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
-use crate::memory::{EntryType, MemoryEntry, MemoryStore};
+use crate::memory::{EntryType, MemoryEntry, MemoryLog, MemorySlice, MemoryStore};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -47,16 +47,30 @@ fn tool_defs() -> Value {
         },
         {
             "name": "memory_list",
-            "description": "List every memory entry in the per-user host-* memory store for the current project.",
-            "inputSchema": {"type": "object", "properties": {}}
+            "description": "List memory summaries, not bodies. Use this for recorded history and past decisions. Pass source (per-user or repo), limit (entries per page, default 20), query (a case-insensitive text filter) and cursor (the `next` value from a previous memory_list). The repo source lists the project's MEMORY.md log; the per-user source lists ~/.host-memory/<project>/.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "enum": ["per-user", "repo"], "description": "which memory tier (default per-user)"},
+                    "limit": {"type": "integer", "description": "entries per page (default 20, max 200)"},
+                    "cursor": {"type": "string", "description": "the `next` value from a previous memory_list"},
+                    "query": {"type": "string", "description": "case-insensitive text filter over the title and description"}
+                }
+            }
         },
         {
             "name": "memory_read",
-            "description": "Read one memory entry by slug from the per-user store.",
+            "description": "Read one memory entry or one bounded page. Pass source, the slug (per-user) or id (repo), and optional offset/limit in bytes (default 8192). A large entry is sliced; the reply names the next offset. For the repo log without an id, pass cursor (the `next` value) to page.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"slug": {"type": "string", "description": "the entry slug"}},
-                "required": ["slug"]
+                "properties": {
+                    "source": {"type": "string", "enum": ["per-user", "repo"], "description": "which memory tier (default per-user)"},
+                    "slug": {"type": "string", "description": "the per-user entry slug"},
+                    "id": {"type": "string", "description": "the repo entry id from memory_list"},
+                    "cursor": {"type": "string", "description": "the `next` value from a previous repo memory_read"},
+                    "offset": {"type": "integer", "description": "byte offset to start from (default 0)"},
+                    "limit": {"type": "integer", "description": "bytes to return (default 8192, max 32768)"}
+                }
             }
         },
         {
@@ -82,7 +96,7 @@ fn tool_defs() -> Value {
         },
         {
             "name": "goal_show",
-            "description": "The orientation emission (plan/0101): purpose, position, needs-you, CI, frontier, tree, and the suggested next move on the last line. Read-only; the loop's whole interface.",
+            "description": "The active milestone only (plan/0101): purpose, position, needs-you, CI, frontier, tree, and the suggested next move on the last line. Read-only. Recorded history and past decisions live in memory_list, not here.",
             "inputSchema": {"type": "object", "properties": {}}
         },
         {
@@ -152,6 +166,15 @@ fn name_from_elicitation(resp: &Value) -> Option<String> {
 /// A text tool result (`content` array), flagged as an error when `is_error`.
 fn tool_result(text: &str, is_error: bool) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": is_error})
+}
+
+/// Render a bounded slice, naming the next offset when the entry continues.
+fn render_slice(slice: &MemorySlice) -> String {
+    let mut out = slice.text.clone();
+    if let Some(next) = slice.next {
+        out.push_str(&format!("\n[next offset {next} of {} bytes]", slice.total));
+    }
+    out
 }
 
 /// Build the argv for a verb subprocess from the tool-call arguments. `adopt` passes the
@@ -305,27 +328,99 @@ fn handle_memory_call(verb: &str, args: &Value, project_dir: &Path) -> Value {
     };
     match verb {
         "memory_list" => {
-            let entries = match store.list() {
-                Ok(e) => e,
+            let source = args.get("source").and_then(Value::as_str).unwrap_or("per-user");
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+            let cursor = args.get("cursor").and_then(Value::as_str);
+            if source == "repo" {
+                let log = match MemoryLog::open(&project_dir.join("MEMORY.md")) {
+                    Ok(l) => l,
+                    Err(e) => return tool_result(&e, true),
+                };
+                let query = args.get("query").and_then(Value::as_str);
+                let page = match log.index_page(limit, cursor, query) {
+                    Ok(p) => p,
+                    Err(e) => return tool_result(&e, true),
+                };
+                if page.items.is_empty() {
+                    return tool_result("(no repo memory entries)", false);
+                }
+                let mut out = String::new();
+                for e in &page.items {
+                    let date = if e.date.is_empty() { "(undated)" } else { &e.date };
+                    out.push_str(&format!(
+                        "- {date} — {} ({} bytes) id={}\n",
+                        e.title, e.bytes, e.id
+                    ));
+                }
+                if let Some(n) = &page.next {
+                    out.push_str(&format!("next: {n}\n"));
+                }
+                return tool_result(&out, false);
+            }
+            if source != "per-user" {
+                return tool_result("memory_list source must be per-user or repo", true);
+            }
+            let query = args.get("query").and_then(Value::as_str);
+            let page = match store.list_page(limit, cursor, query) {
+                Ok(p) => p,
                 Err(e) => return tool_result(&format!("list: {e}"), true),
             };
-            if entries.is_empty() {
+            if page.items.is_empty() {
                 return tool_result("(no memory entries)", false);
             }
-            let text = entries
-                .iter()
-                .map(|e| format!("- [{}]({}.md): {}", e.slug, e.slug, e.description))
-                .collect::<Vec<_>>()
-                .join("\n");
-            tool_result(&text, false)
+            let mut out = String::new();
+            for s in &page.items {
+                out.push_str(&format!(
+                    "- [{}]({}.md): {} ({} bytes)\n",
+                    s.title, s.slug, s.description, s.bytes
+                ));
+            }
+            if let Some(n) = &page.next {
+                out.push_str(&format!("next: {n}\n"));
+            }
+            tool_result(&out, false)
         }
         "memory_read" => {
+            let source = args.get("source").and_then(Value::as_str).unwrap_or("per-user");
+            let limit = (args.get("limit").and_then(Value::as_u64).unwrap_or(8192) as usize).clamp(1, 32768);
+            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            if source == "repo" {
+                let log = match MemoryLog::open(&project_dir.join("MEMORY.md")) {
+                    Ok(l) => l,
+                    Err(e) => return tool_result(&e, true),
+                };
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(id) = id {
+                    return match log.read_entry(id, offset, limit) {
+                        Ok(slice) => tool_result(&render_slice(&slice), false),
+                        Err(e) => tool_result(&e, true),
+                    };
+                }
+                let cursor = args.get("cursor").and_then(Value::as_str);
+                return match log.read_page(cursor, limit) {
+                    Ok(page) => {
+                        let mut out = page.items.join("");
+                        if let Some(n) = page.next {
+                            out.push_str(&format!("\nnext: {n}"));
+                        }
+                        tool_result(&out, false)
+                    }
+                    Err(e) => tool_result(&e, true),
+                };
+            }
+            if source != "per-user" {
+                return tool_result("memory_read source must be per-user or repo", true);
+            }
             let slug = args.get("slug").and_then(Value::as_str).unwrap_or("").trim();
             if slug.is_empty() {
                 return tool_result("memory_read requires a 'slug'", true);
             }
-            match store.read(slug) {
-                Ok(entry) => tool_result(&entry.render(), false),
+            match store.read_slice(slug, offset, limit) {
+                Ok(slice) => tool_result(&render_slice(&slice), false),
                 Err(e) => tool_result(&format!("read {slug}: {e}"), true),
             }
         }
@@ -689,6 +784,53 @@ mod tests {
         assert!(text.contains("wrote alpha"), "write result: {text}");
         assert!(text.contains("alpha.md"), "list result includes the entry: {text}");
         assert!(text.contains("Alpha body"), "read result includes the body: {text}");
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[tokio::test]
+    async fn memory_repo_list_pages_with_limit_and_cursor() {
+        let _home = HOME.lock().await;
+        let (home, project) = memory_fixture();
+        std::env::set_var("HOME", home.as_os_str());
+        std::fs::write(
+            project.join("MEMORY.md"),
+            "- 2026-12-05 — **First.** Body one.\n\n- 2026-12-04 — **Second.** Body two.\n\n- 2026-12-03 — **Third.** Body three.\n",
+        )
+        .unwrap();
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#, "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_list","arguments":{"source":"repo","limit":2}}}"#, "\n",
+        );
+        let mut out: Vec<u8> = Vec::new();
+        let run = |_: &[String]| ("unused\n".to_string(), 0);
+        serve(BufReader::new(input.as_bytes()), &mut out, run, project.clone()).await;
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("First."), "first page: {text}");
+        assert!(text.contains("Second."), "first page: {text}");
+        assert!(!text.contains("Third."), "third entry is off the first page: {text}");
+        assert!(text.contains("next:"), "cursor named: {text}");
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[tokio::test]
+    async fn memory_repo_read_slices_a_large_entry() {
+        let _home = HOME.lock().await;
+        let (home, project) = memory_fixture();
+        std::env::set_var("HOME", home.as_os_str());
+        let big = format!("- 2026-12-05 — **Big.** {}\n", "x".repeat(200));
+        std::fs::write(project.join("MEMORY.md"), big).unwrap();
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#, "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_read","arguments":{"source":"repo","limit":40}}}"#, "\n",
+        );
+        let mut out: Vec<u8> = Vec::new();
+        let run = |_: &[String]| ("unused\n".to_string(), 0);
+        serve(BufReader::new(input.as_bytes()), &mut out, run, project.clone()).await;
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Big."), "first slice: {text}");
+        assert!(text.contains("next: ") && text.contains('@'), "slice names the continuation: {text}");
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&project);
     }
