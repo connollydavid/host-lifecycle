@@ -3130,7 +3130,13 @@ fn plan_readme_link_targets(index: &str) -> Vec<String> {
 /// inside a fenced block is masked out, so an example link never counts as live.
 fn plan_index_problems(docs: &[(String, String)]) -> Vec<String> {
     let owed: Vec<String> = docs.iter().filter_map(|(rel, _)| milestone_dir_of(rel)).collect();
-    let Some((_, plan)) = docs.iter().find(|(r, _)| r == "PLAN.md") else {
+    // The same landing the book reads (host-lifecycle#42, #46, #49): the root
+    // `PLAN.md` when present, else the template's room-side `plan/PLAN.md`.
+    let Some((_, plan)) = docs
+        .iter()
+        .find(|(r, _)| r == "PLAN.md")
+        .or_else(|| docs.iter().find(|(r, _)| r == "plan/PLAN.md"))
+    else {
         return Vec::new();
     };
     let index = mask_fenced_lines(plan).join("\n");
@@ -4416,6 +4422,21 @@ mod task_tests {
         assert_eq!(slugify("  Build & test (CI)!  "), "build-test-ci");
         assert_eq!(slugify("0042: ship it"), "0042-ship-it");
         assert_eq!(slugify("!!!"), "");
+    }
+
+    // host-lifecycle#42, #46, #49: the coverage clause reads the same landing the
+    // book reads, so a template-shaped `plan/PLAN.md` index is judged, not ignored.
+    #[test]
+    fn plan_index_coverage_reads_the_room_index() {
+        let docs = vec![
+            doc("plan/PLAN.md", "| [plan/0001-x](plan/0001-x/README.md) |\n"),
+            doc("plan/0001-x/README.md", "# x\n"),
+        ];
+        assert!(
+            plan_index_problems(&docs).is_empty(),
+            "{:?}",
+            plan_index_problems(&docs)
+        );
     }
 
     // issue #39: the anchor rule's remedy (keep the title, rename the anchor) must not
@@ -9668,6 +9689,23 @@ fn flat_room(root: &Path, dir_name: &str, title: &str, room: &'static str) -> Se
         });
     }
     Section { title: title.to_string(), room, required: !pages.is_empty(), pages }
+}
+
+/// The milestone index landing: root `PLAN.md` when present, else the template's
+/// room-side `plan/PLAN.md`, else the root (a writer creates it). The book, the
+/// goal row check and the coverage clause share this preference (host-lifecycle#42,
+/// #46, #49): a template-shaped adopter must not read a row missing from a file it
+/// never had.
+pub(crate) fn plan_index_path(root: &Path) -> PathBuf {
+    let root_md = root.join("PLAN.md");
+    let room_md = root.join("plan").join("PLAN.md");
+    if root_md.is_file() {
+        root_md
+    } else if room_md.is_file() {
+        room_md
+    } else {
+        root_md
+    }
 }
 
 /// The Plan room (What/When): a landing page (root `PLAN.md` if present, else

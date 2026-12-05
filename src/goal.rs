@@ -48,6 +48,65 @@ fn goal_state(receipts: &[Receipt]) -> GoalState {
     state
 }
 
+/// Every goal whose last transition is `park`, in first-seen order, with its
+/// reason. A `set` after a park takes the active slot and leaves the parked goal
+/// listed beside it (host-lifecycle#51); the single-slot fold in `goal_state`
+/// still names one active goal.
+fn parked_goals(receipts: &[Receipt]) -> Vec<(String, String)> {
+    let mut last: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    for r in receipts.iter().filter(|r| r.phase == "goal") {
+        let target = r.target.clone().unwrap_or_default();
+        if target.is_empty() {
+            continue;
+        }
+        match last.iter_mut().find(|(t, _, _)| t == &target) {
+            Some(slot) => {
+                slot.1 = r.component.clone();
+                slot.2 = r.reason.clone();
+            }
+            None => last.push((target, r.component.clone(), r.reason.clone())),
+        }
+    }
+    last.into_iter()
+        .filter(|(_, component, _)| component.as_deref() == Some("park"))
+        .map(|(target, _, reason)| (target, reason.unwrap_or_default()))
+        .collect()
+}
+
+/// The `PARKED:` line: every parked goal except `exclude`, so the state's own
+/// target is never listed twice. `None` when nothing remains.
+fn parked_line(parked: &[(String, String)], exclude: Option<&str>) -> Option<String> {
+    let list: Vec<String> = parked
+        .iter()
+        .filter(|(t, _)| Some(t.as_str()) != exclude)
+        .map(|(t, reason)| {
+            if reason.is_empty() {
+                t.clone()
+            } else {
+                format!("{t} ({reason})")
+            }
+        })
+        .collect();
+    if list.is_empty() {
+        None
+    } else {
+        Some(format!("PARKED: {}", list.join("; ")))
+    }
+}
+
+/// The date the goal was first set, so a park/unpark cycle keeps the Status
+/// line and the ledger in agreement (host-lifecycle#51).
+fn goal_since(receipts: &[Receipt], target: &str) -> Option<String> {
+    receipts
+        .iter()
+        .find(|r| {
+            r.phase == "goal"
+                && r.component.as_deref() == Some("set")
+                && r.target.as_deref() == Some(target)
+        })
+        .and_then(|r| r.recorded.clone())
+}
+
 fn read_goal_receipts(root: &Path) -> Vec<Receipt> {
     let text = std::fs::read_to_string(root.join(LEDGER)).unwrap_or_default();
     parse_receipts(&text)
@@ -117,17 +176,28 @@ fn write_goal_surface(root: &Path, receipts: &[Receipt]) {
             let purpose = std::fs::read_to_string(readme_path(root, &t))
                 .map(|r| purpose_of(&r))
                 .unwrap_or_else(|_| "(unreadable)".to_string());
-            format!("# The active goal\n\n{t}: {purpose}.\n\nOrient with: host-lifecycle goal show .\n")
+            let parked = parked_line(&parked_goals(receipts), Some(&t))
+                .map(|l| format!("{l}\n\n"))
+                .unwrap_or_default();
+            format!("# The active goal\n\n{t}: {purpose}.\n\n{parked}Orient with: host-lifecycle goal show .\n")
         }
         GoalState::Parked(t, reason) => {
             format!("# The active goal\n\n{t} is parked: {reason}.\n\nResume with: host-lifecycle goal unpark .\n")
         }
         GoalState::CompletePending(t) => {
+            let parked = parked_line(&parked_goals(receipts), Some(&t))
+                .map(|l| format!("{l}\n\n"))
+                .unwrap_or_default();
             format!(
-                "# The active goal\n\n{t} is complete; the operator's semantic acceptance is owed.\n\nClose with: host-lifecycle goal accept .\n"
+                "# The active goal\n\n{t} is complete; the operator's semantic acceptance is owed.\n\n{parked}Close with: host-lifecycle goal accept .\n"
             )
         }
-        GoalState::None => "# The active goal\n\nNo goal is set. Cut a milestone, then propose it.\n".to_string(),
+        GoalState::None => {
+            let parked = parked_line(&parked_goals(receipts), None)
+                .map(|l| format!("{l}\n\n"))
+                .unwrap_or_default();
+            format!("# The active goal\n\nNo goal is set. Cut a milestone, then propose it.\n\n{parked}")
+        }
     };
     if let Err(e) = std::fs::write(root.join("GOAL.md"), body) {
         eprintln!("host-lifecycle: goal: cannot write GOAL.md: {e}");
@@ -353,7 +423,9 @@ fn milestone_standing(root: &Path, target: &str) -> Result<MilestoneStanding, St
 }
 
 fn plan_row_present(root: &Path, target: &str) -> bool {
-    std::fs::read_to_string(root.join("PLAN.md"))
+    // The same landing the book and the coverage clause read (host-lifecycle#42,
+    // #46, #49): root `PLAN.md` when present, else the template's `plan/PLAN.md`.
+    std::fs::read_to_string(crate::plan_index_path(root))
         .map(|t| t.contains(target))
         .unwrap_or(false)
 }
@@ -420,16 +492,23 @@ fn emission(root: &Path) -> Result<String, String> {
         ));
     }
     let state = goal_state(&receipts);
+    let parked = parked_goals(&receipts);
     let mut out = Vec::new();
     match &state {
         GoalState::None => {
             out.push("GOAL: (none)".to_string());
+            if let Some(line) = parked_line(&parked, None) {
+                out.push(line);
+            }
             out.push("NEEDS YOU: no goal is set; cut a milestone, then propose it".to_string());
             out.push("NEXT: ask the operator to set the goal".to_string());
         }
         GoalState::Parked(target, reason) => {
             out.push(purpose_line(root, target)?);
             out.push(format!("GOAL: {target}"));
+            if let Some(line) = parked_line(&parked, Some(target)) {
+                out.push(line);
+            }
             out.push(position_line(root, target));
             out.push(format!(
                 "NEEDS YOU: the goal is parked ({reason}); resume with unpark, or exit with abandon"
@@ -442,6 +521,9 @@ fn emission(root: &Path) -> Result<String, String> {
         GoalState::Active(target) => {
             out.push(purpose_line(root, target)?);
             out.push(format!("GOAL: {target}"));
+            if let Some(line) = parked_line(&parked, Some(target)) {
+                out.push(line);
+            }
             out.push(position_line(root, target));
             out.push("NEEDS YOU: none".to_string());
             let ci = ci_line(root);
@@ -469,6 +551,9 @@ fn emission(root: &Path) -> Result<String, String> {
         GoalState::CompletePending(target) => {
             out.push(purpose_line(root, target)?);
             out.push(format!("GOAL: {target}"));
+            if let Some(line) = parked_line(&parked, Some(target)) {
+                out.push(line);
+            }
             out.push(position_line(root, target));
             out.push(
                 "NEEDS YOU: the operator's semantic acceptance is owed (goal accept)".to_string(),
@@ -674,7 +759,7 @@ fn print_hazards(hazards: &[Hazard]) {
 /// Append an OWED row to PLAN.md's follow-up table: debt lives where a cold
 /// reader looks first (the cast's second convening).
 fn append_owed_row(root: &Path, target: &str, reason: &str) -> Result<(), String> {
-    let path = root.join("PLAN.md");
+    let path = crate::plan_index_path(root);
     let text = std::fs::read_to_string(&path).map_err(|e| format!("PLAN.md unreadable: {e}"))?;
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     let header = lines.iter().position(|l| l.trim() == "| Follow-up | Named in | Disposition |");
@@ -716,7 +801,7 @@ struct Door {
 const DOORS: &[Door] = &[
     Door {
         name: "host-goal",
-        description: "Orient on the active goal (plan/0101)",
+        description: "Orient on the active goal",
         injection: "host-lifecycle goal show .",
         doctrine: "The block above is the orientation emission. Work the NEXT line. If NEEDS YOU is not none, ask the operator first; nothing else runs. The verbs own the state: never hand-edit a state file.",
     },
@@ -801,7 +886,7 @@ fn usage() -> ! {
     eprintln!("  goal show [<dir>]                          — the orientation emission");
     eprintln!("  goal propose <plan/NNNN-slug> [<dir>]      — print the set command for the operator; writes nothing");
     eprintln!("  goal park --reason <r> [<dir>]             — re-queue (receipt + Status line)");
-    eprintln!("  goal unpark [<dir>]                        — resume");
+    eprintln!("  goal unpark [--reason <r>] [<dir>]         — resume; with an active goal, --reason parks it and swaps the parked one in");
     eprintln!("  goal abandon --reason <r> [<dir>]          — exit honestly (receipt + OWED row in PLAN.md)");
     eprintln!("  goal accept <plan/NNNN-slug> [<dir>]       — the operator's semantic acceptance on the closure record
   goal repair [<dir>]                        — reconcile the sidecar to the tracked record");
@@ -852,7 +937,7 @@ pub fn goal(args: &[String]) {
             propose(&root, &target);
         }
         "park" => park(&root, reason.as_deref()),
-        "unpark" => unpark(&root),
+        "unpark" => unpark(&root, reason.as_deref()),
         "abandon" => abandon(&root, reason.as_deref()),
         "repair" => repair(&root),
         "accept" => {
@@ -957,9 +1042,11 @@ fn set(root: &Path, target: &str) {
             eprintln!("           remedy: host-lifecycle goal accept {t} .");
             process::exit(1);
         }
-        GoalState::Parked(t, _) => {
-            eprintln!("host-lifecycle: goal: HAZARD   parked — {t} is parked; unpark or abandon it first");
-            process::exit(1);
+        GoalState::Parked(t, reason) => {
+            // Parking frees the active slot (host-lifecycle#51): the parked goal
+            // stays in the log and on its Status line, and the new goal is active
+            // beside it.
+            println!("goal set: {t} stays parked ({reason}); the new goal takes the active slot");
         }
     }
     let receipt = goal_receipt("set", target, "done", &[]);
@@ -1016,19 +1103,53 @@ fn park(root: &Path, reason: Option<&str>) {
     }
 }
 
-fn unpark(root: &Path) {
-    match goal_state(&read_goal_receipts(root)) {
+fn unpark(root: &Path, reason: Option<&str>) {
+    let receipts = read_goal_receipts(root);
+    match goal_state(&receipts) {
         GoalState::CompletePending(t) => {
             eprintln!("host-lifecycle: goal: {t} is complete pending acceptance; run goal accept {t} .");
             process::exit(1);
         }
-        GoalState::Parked(t, _) | GoalState::Active(t) => {
+        GoalState::Active(t) => {
+            // The slot is occupied: a resume swaps, parking the active goal for a
+            // recorded reason, or refuses with that remedy (host-lifecycle#51).
+            let parked = parked_goals(&receipts);
+            let Some((resume, _)) = parked.iter().find(|(p, _)| p != &t).cloned() else {
+                eprintln!("host-lifecycle: goal: {t} is already active; nothing to unpark");
+                process::exit(1);
+            };
+            let Some(why) = reason.filter(|r| !r.trim().is_empty()) else {
+                eprintln!("host-lifecycle: goal: HAZARD   slot-busy — {t} is active; {resume} is parked");
+                eprintln!("           remedy: host-lifecycle goal unpark --reason <why {t} parks> . (the swap parks {t} and resumes {resume})");
+                process::exit(1);
+            };
+            let park_receipt = goal_receipt("park", &t, "done", &[("reason", why.to_string())]);
+            if let Err(e) = append_receipt(root, &park_receipt) {
+                eprintln!("host-lifecycle: goal: cannot append receipt: {e}");
+                process::exit(2);
+            }
+            write_readme_status(root, &t, Some(&format!("parked ({why}) since {}", today())));
+            let resume_receipt = goal_receipt("unpark", &resume, "done", &[]);
+            if let Err(e) = append_receipt(root, &resume_receipt) {
+                eprintln!("host-lifecycle: goal: cannot append receipt: {e}");
+                process::exit(2);
+            }
+            let since = goal_since(&receipts, &resume).unwrap_or_else(today);
+            write_readme_status(root, &resume, Some(&format!("active goal since {since}")));
+            write_claim(root, Some(&resume));
+            write_goal_surface(root, &read_goal_receipts(root));
+            println!("goal unpark: {t} parked ({why}); {resume} resumed");
+        }
+        GoalState::Parked(t, _) => {
             let receipt = goal_receipt("unpark", &t, "done", &[]);
             if let Err(e) = append_receipt(root, &receipt) {
                 eprintln!("host-lifecycle: goal: cannot append receipt: {e}");
                 process::exit(2);
             }
-            write_readme_status(root, &t, Some(&format!("active goal since {}", today())));
+            // Keep the original set date: the ledger and the Status line agree
+            // across a park/unpark cycle (host-lifecycle#51).
+            let since = goal_since(&receipts, &t).unwrap_or_else(today);
+            write_readme_status(root, &t, Some(&format!("active goal since {since}")));
             write_claim(root, Some(&t));
             write_goal_surface(root, &read_goal_receipts(root));
             println!("goal unpark: {t} resumed");
@@ -1227,6 +1348,54 @@ mod tests {
             "[receipt \"goal\" \"set\"]\n    disposition = done\n    target = plan/0100-fixture\n\n[receipt \"goal\" \"abandon\"]\n    disposition = done\n    target = plan/0100-fixture\n",
         );
         assert_eq!(goal_state(&receipts), GoalState::None);
+    }
+
+    // host-lifecycle#42, #46, #49: the row check reads the same landing the book
+    // reads, so a template-shaped adopter's `plan/PLAN.md` index passes.
+    #[test]
+    fn plan_row_reads_the_room_index_fallback() {
+        let root = temp_root("room-index");
+        std::fs::create_dir_all(root.join("plan/0100-fixture")).unwrap();
+        std::fs::write(root.join("plan/PLAN.md"), "| [plan/0100-fixture] |\n").unwrap();
+        std::fs::write(root.join("plan/0100-fixture/README.md"), "# x\n\n**Status: cut**\n").unwrap();
+        assert!(plan_row_present(&root, "plan/0100-fixture"));
+        assert!(!plan_row_present(&root, "plan/9999-other"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // host-lifecycle#51: parking frees the active slot, and the parked goal stays
+    // listed beside the new active one.
+    #[test]
+    fn a_set_after_a_park_takes_the_slot_and_the_parked_goal_stays_listed() {
+        let receipts = parse_receipts(
+            "[receipt \"goal\" \"set\"]\n    disposition = done\n    target = plan/0100-fixture\n\n[receipt \"goal\" \"park\"]\n    disposition = done\n    target = plan/0100-fixture\n    reason = upstream block\n\n[receipt \"goal\" \"set\"]\n    disposition = done\n    target = plan/0101-other\n",
+        );
+        assert_eq!(goal_state(&receipts), GoalState::Active("plan/0101-other".into()));
+        let parked = parked_goals(&receipts);
+        assert_eq!(parked, vec![("plan/0100-fixture".to_string(), "upstream block".to_string())]);
+        assert_eq!(
+            parked_line(&parked, Some("plan/0101-other")),
+            Some("PARKED: plan/0100-fixture (upstream block)".to_string())
+        );
+    }
+
+    // host#31 / host-lifecycle#48: the emitted door is adopter-neutral.
+    #[test]
+    fn the_door_description_names_no_foreign_plan() {
+        assert!(
+            DOORS.iter().all(|d| !d.description.contains("plan/")),
+            "a door description carries a register pointer"
+        );
+    }
+
+    // host-lifecycle#51: a resume keeps the original set date, so the Status line
+    // and the receipt ledger agree across a park/unpark cycle.
+    #[test]
+    fn goal_since_keeps_the_original_set_date() {
+        let receipts = parse_receipts(
+            "[receipt \"goal\" \"set\"]\n    disposition = done\n    target = plan/0100-fixture\n    recorded = 2026-11-18\n",
+        );
+        assert_eq!(goal_since(&receipts, "plan/0100-fixture").as_deref(), Some("2026-11-18"));
     }
 
     // plan/0108: the mechanical gates close the work; the operator's semantic
