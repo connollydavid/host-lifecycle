@@ -48,11 +48,13 @@ tokens, larger than a 64k serving window. The memory surface is therefore
 paged, and one implementation serves both faces: the CLI verb and the MCP
 `memory_list` / `memory_read` tools.
 
-    host-lifecycle memory index [--source repo|per-user] [--limit N] [--cursor C] [--query TEXT]
-    host-lifecycle memory read <id|slug> [--source repo|per-user] [--offset N] [--limit N]
+    host-lifecycle memory index [--dir <dir>] [--source repo|per-user] [--limit N] [--cursor C] [--query TEXT]
+    host-lifecycle memory read <id|slug> [--dir <dir>] [--source repo|per-user] [--offset N] [--limit N]
 
 The repo log is the default source on both faces; `--source per-user` (MCP
-`source: "per-user"`) reads the optional per-user store. `index` returns
+`source: "per-user"`) reads the optional per-user store. The project
+directory is `--dir` (the working directory by default); given positionally it
+is refused. `index` returns
 summaries only — a slug and description for the per-user store, a date, title,
 byte count and id for the repo log — and names a `next` cursor when more
 entries follow; `--query` narrows the list before it is paged. `read` returns

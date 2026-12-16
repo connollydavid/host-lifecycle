@@ -1171,3 +1171,23 @@ fn an_unreadable_declared_file_gates() {
     fs::set_permissions(base.join("doc.md"), fs::Permissions::from_mode(0o644)).unwrap();
     let _ = fs::remove_dir_all(&base);
 }
+
+// `memory` takes the project directory by flag alone, so a positional one is
+// refused: dropped in silence, the read would answer from the working
+// directory and pass for the project that was named.
+#[test]
+fn memory_refuses_a_positional_project_directory() {
+    let base = fixture("memory-positional");
+    let dir = base.to_string_lossy().to_string();
+    fs::write(base.join("MEMORY.md"), "- 2026-12-16 — **Fixture entry.** Body.\n").unwrap();
+
+    let (code, text) = run(&["memory", "index", "--dir", &dir]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("Fixture entry."), "--dir reads the named project: {text}");
+    let (code, text) = run(&["memory", "index", &dir]);
+    assert_eq!(code, 2, "a positional directory is refused, not ignored: {text}");
+    assert!(text.contains("--dir"), "the remedy is named: {text}");
+    let (code, text) = run(&["memory", "read", "some-id", &dir]);
+    assert_eq!(code, 2, "read takes one positional, the id: {text}");
+    let _ = fs::remove_dir_all(&base);
+}

@@ -843,6 +843,17 @@ pub fn command(args: &[String]) {
         usage();
         std::process::exit(2);
     };
+    // The project directory is always `--dir`: a positional one is refused,
+    // never dropped in silence while the working directory is read instead.
+    let allowed = usize::from(sub == "read");
+    if positional.len() > allowed {
+        eprintln!(
+            "memory: unexpected argument `{}`; the project directory is --dir <dir>",
+            positional[allowed]
+        );
+        usage();
+        std::process::exit(2);
+    }
     let result = match sub.as_str() {
         "index" => memory_index(&dir, &source, limit.unwrap_or(20), cursor.as_deref(), query.as_deref()),
         "read" => memory_read(
