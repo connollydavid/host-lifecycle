@@ -459,11 +459,6 @@ impl MemoryLog {
         self.entries.len()
     }
 
-    /// Whether the log carries an entry with this id.
-    pub fn has_id(&self, id: &str) -> bool {
-        self.entries.iter().any(|e| e.id == id)
-    }
-
     /// List entry summaries, `limit` per page, starting after `cursor` (an
     /// entry id). `next` is the last id returned.
     pub fn index_page(
@@ -560,33 +555,39 @@ impl MemoryLog {
             .entries
             .iter()
             .find(|e| e.id == id)
-            .ok_or_else(|| format!("no entry {id:?}"))?;
+            .ok_or_else(|| format!("no repo entry {id:?}: re-run the index"))?;
         let text = &self.content[entry.start..entry.end];
         Ok(slice_text(text, offset, limit))
     }
 }
 
+/// Split the log into entries. An entry starts at a top-level bullet (`- `),
+/// at a line that opens with a date, or at a markdown heading, and runs to the
+/// next start, so a headed section is its own entry and never pads the bullet
+/// above it. An undated bullet takes the date of the heading it sits under,
+/// when that heading leads with one.
 fn parse_log_entries(content: &str) -> Vec<LogEntry> {
-    let mut starts = Vec::new();
+    let mut starts: Vec<(usize, String)> = Vec::new();
+    let mut section_date = String::new();
     let mut pos = 0usize;
     for line in content.split_inclusive('\n') {
-        if line.starts_with("- ") {
-            starts.push(pos);
+        if let Some(text) = heading_text(line) {
+            section_date = leading_date(text).unwrap_or("").to_string();
+            starts.push((pos, section_date.clone()));
+        } else if let Some(rest) = line.strip_prefix("- ") {
+            let date = leading_date(rest).unwrap_or(&section_date).to_string();
+            starts.push((pos, date));
+        } else if let Some(date) = leading_date(line) {
+            starts.push((pos, date.to_string()));
         }
         pos += line.len();
     }
     let mut seen = BTreeMap::<String, usize>::new();
     let mut out = Vec::with_capacity(starts.len());
-    for (i, start) in starts.iter().copied().enumerate() {
-        let end = starts.get(i + 1).copied().unwrap_or(content.len());
-        let block = &content[start..end];
-        let first = block.lines().next().unwrap_or("");
-        let date = first
-            .strip_prefix("- ")
-            .and_then(|s| s.get(..10))
-            .filter(|s| s.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
-            .unwrap_or("");
-        let title = log_title(first);
+    for (i, (start, date)) in starts.iter().enumerate() {
+        let start = *start;
+        let end = starts.get(i + 1).map(|s| s.0).unwrap_or(content.len());
+        let first = content[start..end].lines().next().unwrap_or("");
         let hash = format!("{:016x}", fnv1a(first));
         let n = seen.entry(hash.clone()).or_insert(0);
         let id = if *n == 0 {
@@ -597,8 +598,8 @@ fn parse_log_entries(content: &str) -> Vec<LogEntry> {
         *n += 1;
         out.push(LogEntry {
             id,
-            date: date.to_string(),
-            title,
+            date: date.clone(),
+            title: log_title(first),
             bytes: end - start,
             start,
             end,
@@ -607,14 +608,43 @@ fn parse_log_entries(content: &str) -> Vec<LogEntry> {
     out
 }
 
+/// The text of a markdown heading line (one to six `#` and a space). A line
+/// such as `#63 shipped` is prose that opens with an issue number.
+fn heading_text(line: &str) -> Option<&str> {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    ((1..=6).contains(&hashes) && line[hashes..].starts_with(' ')).then(|| line[hashes..].trim())
+}
+
+/// A leading `YYYY-MM-DD`.
+fn leading_date(s: &str) -> Option<&str> {
+    let d = s.get(..10)?;
+    d.bytes()
+        .enumerate()
+        .all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() })
+        .then_some(d)
+}
+
+/// The summary title: the bold lead when the entry opens with one, else a
+/// heading's text, else the first 80 characters, each without the marker and
+/// without a leading date (the index prints the date in its own field).
 fn log_title(first: &str) -> String {
-    if let Some(open) = first.find("— **") {
-        let rest = &first[open + "— **".len()..];
-        if let Some(close) = rest.find("**") {
-            return rest[..close].trim().to_string();
+    let (text, heading) = match heading_text(first) {
+        Some(t) => (t, true),
+        None => (first.strip_prefix("- ").unwrap_or(first).trim(), false),
+    };
+    let text = match leading_date(text) {
+        Some(d) => text[d.len()..].trim_start_matches([' ', '—', '–', '-', ':']),
+        None => text,
+    };
+    if let Some(inner) = text.strip_prefix("**") {
+        if let Some(close) = inner.find("**") {
+            return inner[..close].trim().to_string();
         }
     }
-    first.trim_start_matches("- ").chars().take(80).collect()
+    if heading {
+        return text.to_string();
+    }
+    text.chars().take(80).collect::<String>().trim_end().to_string()
 }
 
 fn fnv1a(s: &str) -> u64 {
@@ -766,7 +796,7 @@ fn validate_ymd(s: &str) -> Result<(), String> {
 pub fn command(args: &[String]) {
     let mut sub: Option<String> = None;
     let mut dir = PathBuf::from(".");
-    let mut source = String::from("per-user");
+    let mut source = String::from("repo");
     let mut limit: Option<usize> = None;
     let mut cursor: Option<String> = None;
     let mut query: Option<String> = None;
@@ -815,14 +845,14 @@ pub fn command(args: &[String]) {
     };
     let result = match sub.as_str() {
         "index" => memory_index(&dir, &source, limit.unwrap_or(20), cursor.as_deref(), query.as_deref()),
-        "read" => {
-            let id = positional
-                .first()
-                .cloned()
-                .or_else(|| cursor.clone())
-                .unwrap_or_default();
-            memory_read(&dir, &source, &id, offset, limit.unwrap_or(8192).clamp(1, 32768))
-        }
+        "read" => memory_read(
+            &dir,
+            &source,
+            positional.first().map(String::as_str),
+            cursor.as_deref(),
+            offset,
+            limit.unwrap_or(8192),
+        ),
         _ => unreachable!(),
     };
     match result {
@@ -834,7 +864,10 @@ pub fn command(args: &[String]) {
     }
 }
 
-fn memory_index(
+/// One page of summaries as both surfaces print it: a line per entry and a
+/// `next:` line when more follow. `source` is `repo` (the project's
+/// `MEMORY.md`, the default on both surfaces) or `per-user`.
+pub fn memory_index(
     dir: &Path,
     source: &str,
     limit: usize,
@@ -860,13 +893,7 @@ fn memory_index(
         }
         return Ok(out);
     }
-    if source != "per-user" {
-        return Err("--source must be per-user or repo".to_string());
-    }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| "no HOME set; cannot locate the per-user store".to_string())?;
-    let store = MemoryStore::open(&home.join(".host-memory"), dir)?;
+    let store = per_user_store(dir, source)?;
     let page = store.list_page(limit, cursor, query)?;
     if page.items.is_empty() {
         return Ok("(no memory entries)".to_string());
@@ -884,47 +911,51 @@ fn memory_index(
     Ok(out)
 }
 
-fn memory_read(
+/// One bounded read as both surfaces print it. `id` names one entry (a repo
+/// id, or a per-user slug), read from `offset` for at most `limit` bytes;
+/// without an id, `cursor` walks the repo log a page at a time. An
+/// `<id>@<offset>` value is a page cursor wherever it arrives.
+pub fn memory_read(
     dir: &Path,
     source: &str,
-    id: &str,
+    id: Option<&str>,
+    cursor: Option<&str>,
     offset: usize,
     limit: usize,
 ) -> Result<String, String> {
+    let limit = limit.clamp(1, 32768);
+    let id = id.map(str::trim).filter(|s| !s.is_empty());
     if source == "repo" {
         let log = MemoryLog::open(&dir.join("MEMORY.md"))?;
-        if id.contains('@') {
-            let page = log.read_page(Some(id), limit)?;
-            let mut out = page.items.join("");
-            if let Some(n) = page.next {
-                out.push_str(&format!("\nnext: {n}"));
-            }
-            return Ok(out);
-        }
-        if !id.is_empty() && log.has_id(id) {
+        let (id, cursor) = match id {
+            Some(c) if c.contains('@') => (None, Some(c)),
+            other => (other, cursor),
+        };
+        if let Some(id) = id {
             return log.read_entry(id, offset, limit).map(|s| render_slice(&s));
         }
-        if !id.is_empty() {
-            return Err(format!("no repo entry {id:?}: re-run the index"));
-        }
-        let page = log.read_page(None, limit)?;
+        let page = log.read_page(cursor, limit)?;
         let mut out = page.items.join("");
         if let Some(n) = page.next {
             out.push_str(&format!("\nnext: {n}"));
         }
         return Ok(out);
     }
+    let store = per_user_store(dir, source)?;
+    let Some(slug) = id else {
+        return Err("a per-user read requires a slug".to_string());
+    };
+    store.read_slice(slug, offset, limit).map(|s| render_slice(&s))
+}
+
+fn per_user_store(dir: &Path, source: &str) -> Result<MemoryStore, String> {
     if source != "per-user" {
-        return Err("--source must be per-user or repo".to_string());
-    }
-    if id.is_empty() {
-        return Err("read requires a slug".to_string());
+        return Err(format!("source {source:?} must be repo or per-user"));
     }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| "no HOME set; cannot locate the per-user store".to_string())?;
-    let store = MemoryStore::open(&home.join(".host-memory"), dir)?;
-    store.read_slice(id, offset, limit).map(|s| render_slice(&s))
+    MemoryStore::open(&home.join(".host-memory"), dir)
 }
 
 fn render_slice(slice: &MemorySlice) -> String {
@@ -936,7 +967,7 @@ fn render_slice(slice: &MemorySlice) -> String {
 }
 
 fn usage() {
-    eprintln!("usage: host-lifecycle memory <index|read> [--dir <dir>] [--source per-user|repo] [--limit N] [--cursor C] [--query TEXT] [--offset N]");
+    eprintln!("usage: host-lifecycle memory <index|read> [--dir <dir>] [--source repo|per-user] [--limit N] [--cursor C] [--query TEXT] [--offset N]");
 }
 
 #[cfg(test)]
@@ -1143,6 +1174,10 @@ mod tests {
             };
             store.write(&entry).unwrap();
         }
+        // A body that is not text at all cannot stop a summary page, which
+        // touches only the index and the file size.
+        fs::write(store.dir().join("gamma.md"), [0xff, 0xfe, 0xfd]).unwrap();
+        assert!(store.read_slice("gamma", 0, 10).is_err(), "the body is unreadable");
         let first = store.list_page(2, None, None).unwrap();
         assert_eq!(first.items.len(), 2);
         assert_eq!(first.items[0].slug, "alpha");
@@ -1151,6 +1186,7 @@ mod tests {
         let second = store.list_page(2, first.next.as_deref(), None).unwrap();
         assert_eq!(second.items.len(), 1);
         assert_eq!(second.items[0].slug, "gamma");
+        assert_eq!(second.items[0].bytes, 3);
         assert_eq!(second.next, None);
     }
 
@@ -1180,11 +1216,13 @@ mod tests {
     fn repo_log_parses_entries_and_pages_by_cursor() {
         let log = "# memory\n\n- 2026-12-05 — **First.** Body one.\n  more one.\n\n- 2026-12-04 — **Second.** Body two.\n\n- **Undated.** Body three.\n";
         let parsed = parse_log_entries(log);
-        assert_eq!(parsed.len(), 3);
-        assert_eq!(parsed[0].date, "2026-12-05");
-        assert_eq!(parsed[0].title, "First.");
-        assert_eq!(parsed[1].date, "2026-12-04");
-        assert_eq!(parsed[2].date, "");
+        assert_eq!(parsed.len(), 4, "the heading is an entry of its own");
+        assert_eq!(parsed[0].title, "memory");
+        assert_eq!(parsed[1].date, "2026-12-05");
+        assert_eq!(parsed[1].title, "First.");
+        assert_eq!(parsed[2].date, "2026-12-04");
+        assert_eq!(parsed[3].date, "");
+        assert_eq!(parsed[3].title, "Undated.");
     }
 
     #[test]
@@ -1272,5 +1310,96 @@ mod tests {
         let page = store.list_page(10, None, Some("MCP")).unwrap();
         assert_eq!(page.items.len(), 2);
         assert!(page.items.iter().all(|s| s.description.contains("mcp")));
+    }
+
+    #[test]
+    fn an_exact_cap_page_is_whole_and_names_no_continuation() {
+        let s = "a—b";
+        let whole = slice_text(s, 0, s.len());
+        assert_eq!(whole.text, s);
+        assert_eq!(whole.next, None, "no empty page after an exact fit");
+
+        let dir = tmp_root();
+        let path = dir.join("MEMORY.md");
+        let first = "- 2026-12-05 — **First.** One.\n";
+        fs::write(&path, format!("{first}- 2026-12-04 — **Second.** Two.\n")).unwrap();
+        let log = MemoryLog::open(&path).unwrap();
+        let page = log.read_page(None, first.len()).unwrap();
+        assert_eq!(page.items[0], first);
+        let next = page.next.expect("the next entry is named");
+        assert!(!next.contains('@'), "an exact fit does not cut the entry: {next}");
+        assert!(log.read_page(Some(&next), 64).unwrap().items[0].contains("Second."));
+    }
+
+    #[test]
+    fn an_empty_store_pages_to_nothing() {
+        let dir = tmp_root();
+        let log = MemoryLog::open(&dir.join("MEMORY.md")).unwrap();
+        assert!(log.is_empty());
+        let index = log.index_page(20, None, None).unwrap();
+        assert!(index.items.is_empty());
+        assert_eq!(index.next, None);
+        let page = log.read_page(None, 8192).unwrap();
+        assert!(page.items.is_empty());
+        assert_eq!(page.next, None);
+        assert_eq!(memory_index(&dir, "repo", 20, None, None).unwrap(), "(no repo memory entries)");
+
+        let store = MemoryStore::open(&dir, Path::new("/proj/empty")).unwrap();
+        let summaries = store.list_page(20, None, None).unwrap();
+        assert!(summaries.items.is_empty());
+        assert_eq!(summaries.next, None);
+    }
+
+    #[test]
+    fn repo_index_prints_summaries_and_no_body() {
+        let dir = tmp_root();
+        fs::write(
+            dir.join("MEMORY.md"),
+            "- 2026-12-05 — **First.** The body text stays out.\n- 2026-12-04 — **Second.** So does this.\n",
+        )
+        .unwrap();
+        let index = memory_index(&dir, "repo", 20, None, None).unwrap();
+        assert!(index.contains("First.") && index.contains("Second."), "{index}");
+        assert!(!index.contains("body text") && !index.contains("So does"), "{index}");
+    }
+
+    #[test]
+    fn repo_log_headings_start_entries_and_date_the_bullets_under_them() {
+        let log = "- 2026-12-05 — **Newest.** Body.\n# MEMORY.md\n\n### 2025-06-07 — Linter Implementation\n- Built the linter.\n#63 shipped as prose, not a heading.\n\n## plan/0036 done\n\nA paragraph.\n- 2026-07-26 — plan/0077 found a class.\n\n2026-06-30 — plan/0053 complete, as a paragraph.\n";
+        let e = parse_log_entries(log);
+        let got: Vec<(&str, &str)> = e.iter().map(|e| (e.date.as_str(), e.title.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                ("2026-12-05", "Newest."),
+                ("", "MEMORY.md"),
+                ("2025-06-07", "Linter Implementation"),
+                ("2025-06-07", "Built the linter."),
+                ("", "plan/0036 done"),
+                ("2026-07-26", "plan/0077 found a class."),
+                ("2026-06-30", "plan/0053 complete, as a paragraph."),
+            ]
+        );
+        assert!(!log[e[0].start..e[0].end].contains("MEMORY.md"), "a heading never pads the bullet above it");
+        assert!(log[e[3].start..e[3].end].contains("#63 shipped"), "an issue number is not a heading");
+        assert!(log[e[4].start..e[4].end].contains("A paragraph."));
+    }
+
+    #[test]
+    fn repo_cursor_survives_a_prepend_and_a_tail_append() {
+        let dir = tmp_root();
+        let path = dir.join("MEMORY.md");
+        let body = "- 2026-12-05 — **First.** One.\n- 2026-12-04 — **Second.** Two.\n- 2026-12-03 — **Third.** Three.\n";
+        fs::write(&path, body).unwrap();
+        let page = MemoryLog::open(&path).unwrap().index_page(1, None, None).unwrap();
+        let cursor = page.next.expect("more follow");
+        fs::write(
+            &path,
+            format!("- 2026-12-06 — **Newest.** Zero.\n{body}- 2026-12-07 — **Appended.** Tail.\n"),
+        )
+        .unwrap();
+        let rest = MemoryLog::open(&path).unwrap().index_page(10, Some(&cursor), None).unwrap();
+        let titles: Vec<&str> = rest.items.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, ["Second.", "Third.", "Appended."]);
     }
 }

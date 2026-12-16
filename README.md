@@ -51,18 +51,24 @@ paged, and one implementation serves both faces: the CLI verb and the MCP
     host-lifecycle memory index [--source repo|per-user] [--limit N] [--cursor C] [--query TEXT]
     host-lifecycle memory read <id|slug> [--source repo|per-user] [--offset N] [--limit N]
 
-`index` returns summaries only — a slug and description for the per-user
-store, a date, title, byte count and id for the repo log — and names a `next`
-cursor when more entries follow. `read` returns one entry or one bounded page;
-a large entry is sliced at a UTF-8 boundary and the reply names the next
-offset. Pages are bytes, not tokens, so no tokenizer enters the binary: the
-default read page is 8 KiB and the cap is 32 KiB.
+The repo log is the default source on both faces; `--source per-user` (MCP
+`source: "per-user"`) reads the optional per-user store. `index` returns
+summaries only — a slug and description for the per-user store, a date, title,
+byte count and id for the repo log — and names a `next` cursor when more
+entries follow; `--query` narrows the list before it is paged. `read` returns
+one entry or one bounded page; a large entry is sliced at a UTF-8 boundary and
+the reply names the next offset. Pages are bytes, not tokens, so no tokenizer
+enters the binary: the default read page is 8 KiB and the cap is 32 KiB.
 
-A cursor is stable while the log prepends at its head: repo entries are
-addressed by an id derived from the entry's first line, and an unknown cursor
-fails with a named stale-cursor remedy rather than silently restarting. The
-MCP tools carry the same arguments and descriptions; a verb added or changed
-here moves the MCP surface in the same release.
+A repo entry starts at a top-level bullet, at a line that opens with a date,
+or at a markdown heading, so a headed section is an entry of its own; an
+undated bullet takes the date of the heading above it. A cursor is stable
+while the log grows at either end: repo entries are addressed by an id derived
+from the entry's first line, and an unknown cursor fails with a named
+stale-cursor remedy rather than silently restarting. The MCP `memory_list` and
+`memory_read` tools print through the same two functions as the CLI, so the
+faces cannot drift; a verb added or changed here moves the MCP surface in the
+same release.
 
 ## Remap — the enforced adoption rename
 
